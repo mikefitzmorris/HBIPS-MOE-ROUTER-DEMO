@@ -1,0 +1,465 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>HBIPS Mixture-of-Experts Quality Platform (Illustrative)</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js" crossorigin></script>
+</head>
+<body class="bg-slate-100">
+<div id="root"></div>
+
+<script type="text/babel">
+const { useMemo, useState } = React;
+
+const HbipsMoEDemo = () => {
+  const defaultEncounter = {
+    ageStratum: 1,        // 0=child(1-12), 1=adolescent(13-17), 2=adult(18-64), 3=older adult(65+)
+    screeningCompleted: 1,
+    restraintHours: 0.5,
+    seclusionHours: 0.2,
+    continuingCarePlanCreated: 1,
+    continuingCarePlanTransmitted: 0
+  };
+
+  const [encounter, setEncounter] = useState(defaultEncounter);
+  const [showTechnical, setShowTechnical] = useState(false);
+  const [showConnections, setShowConnections] = useState(true);
+  const [topK, setTopK] = useState(3);
+
+  const featureMeta = {
+    ageStratum: { label: 'Age stratum', unit: '0=child · 1=adolescent · 2=adult · 3=older adult', min: 0, max: 3, step: 1, icon: '📅' },
+    screeningCompleted: { label: 'Admission screening completed', unit: '0=no · 1=yes', min: 0, max: 1, step: 1, icon: '📋' },
+    restraintHours: { label: 'Physical restraint hours', unit: 'hours', min: 0, max: 10, step: 0.1, icon: '🔒' },
+    seclusionHours: { label: 'Seclusion hours', unit: 'hours', min: 0, max: 10, step: 0.1, icon: '🚪' },
+    continuingCarePlanCreated: { label: 'Continuing care plan created', unit: '0=no · 1=yes', min: 0, max: 1, step: 1, icon: '📄' },
+    continuingCarePlanTransmitted: { label: 'Care plan transmitted at discharge', unit: '0=no · 1=yes', min: 0, max: 1, step: 1, icon: '📤' }
+  };
+
+  // Illustrative gating weights: how relevant each raw feature is to routing
+  // toward each expert. Hand-authored for teaching only — not derived from data.
+  const gatingWeights = {
+    screeningExpert: { ageStratum: 0.1, screeningCompleted: 1.6, restraintHours: 0.0, seclusionHours: 0.0, continuingCarePlanCreated: 0.0, continuingCarePlanTransmitted: 0.0, bias: -0.2 },
+    restraintExpert: { ageStratum: 0.3, screeningCompleted: 0.0, restraintHours: 1.8, seclusionHours: 0.2, continuingCarePlanCreated: 0.0, continuingCarePlanTransmitted: 0.0, bias: -0.6 },
+    seclusionExpert: { ageStratum: 0.3, screeningCompleted: 0.0, restraintHours: 0.2, seclusionHours: 1.8, continuingCarePlanCreated: 0.0, continuingCarePlanTransmitted: 0.0, bias: -0.6 },
+    carePlanCreatedExpert: { ageStratum: 0.1, screeningCompleted: 0.0, restraintHours: 0.0, seclusionHours: 0.0, continuingCarePlanCreated: 1.7, continuingCarePlanTransmitted: 0.1, bias: -0.3 },
+    carePlanTransmittedExpert: { ageStratum: 0.1, screeningCompleted: 0.0, restraintHours: 0.0, seclusionHours: 0.0, continuingCarePlanCreated: 0.3, continuingCarePlanTransmitted: 1.7, bias: -0.5 },
+    legacyAntipsychoticExpert: { ageStratum: 0.0, screeningCompleted: 0.0, restraintHours: 0.0, seclusionHours: 0.0, continuingCarePlanCreated: 0.0, continuingCarePlanTransmitted: 0.0, bias: -3.5 }
+  };
+
+  const expertMeta = {
+    screeningExpert: {
+      title: 'HBIPS-1 Expert',
+      subtitle: 'Admission screening completeness',
+      description: 'Evaluates whether violence risk, substance use, trauma history, and strengths screening were documented at admission.',
+      active: true
+    },
+    restraintExpert: {
+      title: 'HBIPS-2 Expert',
+      subtitle: 'Physical restraint hours',
+      description: 'Calculates restraint-hours contribution for this encounter, stratified by age group.',
+      active: true
+    },
+    seclusionExpert: {
+      title: 'HBIPS-3 Expert',
+      subtitle: 'Seclusion hours',
+      description: 'Calculates seclusion-hours contribution for this encounter, stratified by age group.',
+      active: true
+    },
+    carePlanCreatedExpert: {
+      title: 'HBIPS-6 Expert',
+      subtitle: 'Continuing care plan created',
+      description: 'Evaluates whether a post-discharge continuing care plan was documented.',
+      active: true
+    },
+    carePlanTransmittedExpert: {
+      title: 'HBIPS-7 Expert',
+      subtitle: 'Care plan transmitted at discharge',
+      description: 'Evaluates whether the continuing care plan was transmitted to the next level of care provider.',
+      active: true
+    },
+    legacyAntipsychoticExpert: {
+      title: 'HBIPS-5 Expert (retired)',
+      subtitle: 'Multiple antipsychotic justification',
+      description: 'Retired measure, retained here only to illustrate how a MoE router can permanently down-weight a deprecated expert instead of deleting it outright.',
+      active: false
+    }
+  };
+
+  const encounterPresets = [
+    { name: 'Routine adult admission', description: 'Standard adult stay, no restrictive interventions.', ageStratum: 2, screeningCompleted: 1, restraintHours: 0, seclusionHours: 0, continuingCarePlanCreated: 1, continuingCarePlanTransmitted: 1 },
+    { name: 'Adolescent with seclusion episode', description: 'Illustrates seclusion-expert activation.', ageStratum: 1, screeningCompleted: 1, restraintHours: 0.2, seclusionHours: 3.4, continuingCarePlanCreated: 1, continuingCarePlanTransmitted: 0 },
+    { name: 'Incomplete discharge documentation', description: 'Illustrates care-plan experts flagging a gap.', ageStratum: 2, screeningCompleted: 1, restraintHours: 0, seclusionHours: 0, continuingCarePlanCreated: 0, continuingCarePlanTransmitted: 0 }
+  ];
+
+  const sigmoid = (x) => 1 / (1 + Math.exp(-x));
+
+  const modelState = useMemo(() => {
+    const normalized = Object.fromEntries(
+      Object.entries(encounter).map(([key, value]) => {
+        const { min, max } = featureMeta[key];
+        return [key, max === min ? 0 : (value - min) / (max - min)];
+      })
+    );
+
+    const gateLogits = {};
+    Object.entries(gatingWeights).forEach(([expert, weights]) => {
+      const sum = Object.keys(normalized).reduce(
+        (acc, key) => acc + normalized[key] * weights[key], 0
+      ) + weights.bias;
+      gateLogits[expert] = sum;
+    });
+
+    const largest = Math.max(...Object.values(gateLogits));
+    const exps = Object.fromEntries(
+      Object.entries(gateLogits).map(([e, l]) => [e, Math.exp(l - largest)])
+    );
+    const total = Object.values(exps).reduce((a, b) => a + b, 0);
+    const gateWeightsSoftmax = Object.fromEntries(
+      Object.entries(exps).map(([e, v]) => [e, v / total])
+    );
+
+    const rankedExperts = Object.entries(gateWeightsSoftmax).sort((a, b) => b[1] - a[1]);
+    const activeExpertSet = new Set(rankedExperts.slice(0, topK).map(([e]) => e));
+
+    const expertOutputs = {};
+    expertOutputs.screeningExpert = {
+      contributesToNumerator: normalized.screeningCompleted >= 1,
+      value: normalized.screeningCompleted,
+      note: normalized.screeningCompleted >= 1
+        ? 'Screening documented — contributes to numerator compliance.'
+        : 'Screening not documented — contributes to a compliance gap.'
+    };
+    expertOutputs.restraintExpert = {
+      value: encounter.restraintHours,
+      note: encounter.restraintHours > 0
+        ? `Contributes ${encounter.restraintHours.toFixed(1)} hours to the restraint-hours rate for this age stratum.`
+        : 'No restraint hours recorded for this encounter.'
+    };
+    expertOutputs.seclusionExpert = {
+      value: encounter.seclusionHours,
+      note: encounter.seclusionHours > 0
+        ? `Contributes ${encounter.seclusionHours.toFixed(1)} hours to the seclusion-hours rate for this age stratum.`
+        : 'No seclusion hours recorded for this encounter.'
+    };
+    expertOutputs.carePlanCreatedExpert = {
+      contributesToNumerator: normalized.continuingCarePlanCreated >= 1,
+      note: normalized.continuingCarePlanCreated >= 1
+        ? 'Continuing care plan created — numerator met.'
+        : 'No continuing care plan documented — numerator gap.'
+    };
+    expertOutputs.carePlanTransmittedExpert = {
+      contributesToNumerator: normalized.continuingCarePlanTransmitted >= 1,
+      note: normalized.continuingCarePlanTransmitted >= 1
+        ? 'Care plan transmitted at discharge — numerator met.'
+        : 'Care plan not transmitted — numerator gap.'
+    };
+    expertOutputs.legacyAntipsychoticExpert = {
+      note: 'Retired measure — router structurally suppresses this expert regardless of inputs.'
+    };
+
+    return { normalized, gateLogits, gateWeightsSoftmax, rankedExperts, activeExpertSet, expertOutputs };
+  }, [encounter, topK]);
+
+  const { normalized, gateLogits, gateWeightsSoftmax, rankedExperts, activeExpertSet, expertOutputs } = modelState;
+
+  const updateFeature = (key, value) => {
+    setEncounter((prev) => ({ ...prev, [key]: Number(value) }));
+  };
+
+  const resetEncounter = () => setEncounter(defaultEncounter);
+
+  const pillBase = 'rounded-full border px-3 py-1.5 text-sm font-medium transition-colors duration-200';
+  const cardBase = 'rounded-2xl border border-slate-200 bg-white shadow-sm';
+  const subCardBase = 'rounded-2xl border border-slate-200 bg-slate-50/70';
+
+  return (
+    <div className="mx-auto max-w-7xl bg-[linear-gradient(180deg,#f7faf9_0%,#f3f8f7_100%)] px-4 py-6 text-slate-900 sm:px-6 lg:px-8">
+      <header className="mb-6">
+        <div className="inline-flex items-center rounded-full border border-teal-200 bg-teal-50 px-3 py-1 text-xs font-semibold uppercase tracking-[0.14em] text-teal-800">
+          Educational AI architecture demo
+        </div>
+
+        <h1 className="mt-4 max-w-4xl text-3xl font-semibold tracking-tight text-slate-900 sm:text-4xl">
+          A Mixture-of-Experts view of HBIPS quality measures
+        </h1>
+
+        <p className="mt-3 max-w-4xl text-base leading-7 text-slate-700 sm:text-lg">
+          Instead of one dense model reacting to every input, a router examines
+          encounter-level data and activates only the most relevant HBIPS measure
+          "experts." Adjust the fields to see routing and expert outputs change.
+        </p>
+      </header>
+
+      <div className="mb-6 rounded-2xl border border-amber-300 bg-amber-50 px-5 py-4 text-amber-950 shadow-sm">
+        <p className="font-semibold">Educational architecture illustration only — not a validated quality reporting tool.</p>
+        <p className="mt-2 text-sm leading-6">
+          Gating weights are hand-authored for teaching purposes. Real HBIPS calculations
+          must follow the Joint Commission Specifications Manual exactly, including
+          age-stratum denominators, exclusions, and numerator logic.
+        </p>
+      </div>
+
+      <section className={`${cardBase} mb-6 p-5 sm:p-6`}>
+        <div className="mb-6 flex flex-wrap items-center gap-3">
+          <button type="button" onClick={() => setShowTechnical((c) => !c)}
+            className={`${pillBase} ${showTechnical ? 'border-slate-300 bg-slate-800 text-white hover:bg-slate-700' : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'}`}>
+            {showTechnical ? 'Hide gating math' : 'Show gating math'}
+          </button>
+
+          <button type="button" onClick={() => setShowConnections((c) => !c)}
+            className={`${pillBase} ${showConnections ? 'border-teal-300 bg-teal-700 text-white hover:bg-teal-800' : 'border-teal-200 bg-teal-50 text-teal-800 hover:bg-teal-100'}`}>
+            {showConnections ? 'Hide routing lines' : 'Show routing lines'}
+          </button>
+
+          <button type="button" onClick={resetEncounter}
+            className={`${pillBase} border-slate-300 bg-slate-100 text-slate-800 hover:bg-slate-200`}>
+            Reset encounter
+          </button>
+
+          <div className="ml-2 flex items-center gap-2 rounded-full border border-slate-300 bg-white px-3 py-1.5">
+            <label htmlFor="topk" className="text-sm font-medium text-slate-700">Top-k experts:</label>
+            <select id="topk" value={topK} onChange={(e) => setTopK(Number(e.target.value))}
+              className="rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-sm">
+              <option value={1}>1</option>
+              <option value={2}>2</option>
+              <option value={3}>3</option>
+              <option value={4}>4</option>
+              <option value={5}>5</option>
+              <option value={6}>6</option>
+            </select>
+          </div>
+        </div>
+
+        <div className="mb-4">
+          <p className="text-sm font-semibold uppercase tracking-[0.12em] text-slate-500">Try an encounter pattern</p>
+        </div>
+
+        <div className="mb-6 grid gap-3 lg:grid-cols-3">
+          {encounterPresets.map((preset) => (
+            <button type="button" key={preset.name} onClick={() => setEncounter(preset)}
+              className="rounded-2xl border border-slate-200 bg-white p-4 text-left shadow-sm transition-all duration-200 hover:-translate-y-0.5 hover:border-teal-300 hover:shadow-md focus:outline-none focus:ring-2 focus:ring-teal-500 focus:ring-offset-2">
+              <div className="text-sm font-semibold text-slate-900">{preset.name}</div>
+              <div className="mt-1 text-sm leading-6 text-slate-600">{preset.description}</div>
+            </button>
+          ))}
+        </div>
+
+        <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
+          {Object.entries(featureMeta).map(([key, meta]) => (
+            <div key={key} className="rounded-2xl border border-slate-200 bg-slate-50/90 p-4">
+              <label htmlFor={key} className="mb-2 flex items-center gap-2 text-sm font-semibold text-slate-800">
+                <span aria-hidden="true" className="text-base">{meta.icon}</span>
+                <span>{meta.label}</span>
+              </label>
+
+              <input id={key} type="range" min={meta.min} max={meta.max} step={meta.step} value={encounter[key]}
+                onChange={(e) => updateFeature(key, e.target.value)}
+                className="mb-3 w-full accent-teal-700" />
+
+              <input type="number" min={meta.min} max={meta.max} step={meta.step} value={encounter[key]}
+                onChange={(e) => updateFeature(key, e.target.value)}
+                aria-label={`${meta.label} numeric value`}
+                className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-center text-sm shadow-sm" />
+
+              <div className="mt-3 text-xs text-slate-500">{meta.unit}</div>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      <section className={`${cardBase} mb-6 overflow-hidden p-4 sm:p-6`}>
+        <div className="mb-4 flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
+          <div>
+            <h2 className="text-xl font-semibold text-slate-900">Router → expert pathway</h2>
+            <p className="mt-1 max-w-3xl text-sm leading-6 text-slate-600">
+              The router scores every expert, then activates only the top-k most
+              relevant experts for this encounter. Inactive experts are skipped
+              entirely for efficiency, mirroring sparse MoE routing.
+            </p>
+          </div>
+
+          <div className="rounded-full bg-teal-50 px-4 py-2 text-sm font-medium text-teal-900">
+            Active experts: {rankedExperts.slice(0, topK).map(([e]) => expertMeta[e].title).join(', ')}
+          </div>
+        </div>
+
+        <div className="overflow-x-auto rounded-2xl border border-slate-200 bg-[linear-gradient(180deg,#ffffff_0%,#f8fbfb_100%)] p-3">
+          <svg width="100%" height="520" viewBox="0 0 920 520" role="img"
+            aria-label="Router directing encounter data to activated HBIPS expert modules">
+
+            <text x="46" y="32" className="fill-slate-700 text-sm font-bold">Encounter data</text>
+            <text x="342" y="32" className="fill-slate-700 text-sm font-bold">Router (gating network)</text>
+            <text x="640" y="32" className="fill-slate-700 text-sm font-bold">HBIPS experts</text>
+
+            {showConnections && Object.keys(featureMeta).map((key, i) => (
+              <line key={`f-${key}`} x1="132" y1={72 + i * 62} x2="372" y2="260"
+                stroke="#0f766e" strokeWidth="1.2" strokeOpacity="0.35" />
+            ))}
+
+            {Object.keys(featureMeta).map((key, i) => (
+              <g key={key}>
+                <circle cx="92" cy={72 + i * 62} r="26" fill="#e6f4f1" stroke="#0f766e" strokeWidth="2" />
+                <text x="132" y={68 + i * 62} className="fill-slate-800 text-xs font-semibold">{featureMeta[key].label}</text>
+                <text x="132" y={86 + i * 62} className="fill-slate-600 text-xs">{encounter[key]}</text>
+              </g>
+            ))}
+
+            <rect x="330" y="210" width="84" height="100" rx="16" fill="#0f766e" opacity="0.12" stroke="#0f766e" strokeWidth="2" />
+            <text x="372" y="255" textAnchor="middle" className="fill-teal-950 text-xs font-bold">Softmax</text>
+            <text x="372" y="270" textAnchor="middle" className="fill-teal-950 text-xs font-bold">router</text>
+
+            {Object.keys(expertMeta).map((expert, index) => {
+              const y = 60 + index * 82;
+              const isActive = activeExpertSet.has(expert);
+              const weight = gateWeightsSoftmax[expert];
+              return (
+                <g key={`route-${expert}`}>
+                  {showConnections && (
+                    <line x1="414" y1="260" x2="700" y2={y}
+                      stroke={isActive ? '#0f766e' : '#cbd5e1'}
+                      strokeWidth={isActive ? Math.max(weight * 10, 1.5) : 1}
+                      strokeOpacity={isActive ? 0.85 : 0.3}
+                      strokeDasharray={expertMeta[expert].active ? '0' : '4 4'} />
+                  )}
+                </g>
+              );
+            })}
+
+            {Object.keys(expertMeta).map((expert, index) => {
+              const y = 60 + index * 82;
+              const isActive = activeExpertSet.has(expert);
+              const weight = gateWeightsSoftmax[expert];
+              const retired = !expertMeta[expert].active;
+              return (
+                <g key={expert}>
+                  <rect x="700" y={y - 30} width="180" height="60" rx="14"
+                    fill={retired ? '#f1f5f9' : (isActive ? `rgba(20,184,166,${Math.max(weight * 2, 0.18)})` : '#f8fafc')}
+                    stroke={retired ? '#94a3b8' : (isActive ? '#115e59' : '#cbd5e1')}
+                    strokeWidth={isActive ? 2.5 : 1.5}
+                    strokeDasharray={retired ? '4 4' : '0'} />
+                  <text x="790" y={y - 8} textAnchor="middle" className="fill-slate-900 text-[11px] font-bold">
+                    {expertMeta[expert].title}
+                  </text>
+                  <text x="790" y={y + 8} textAnchor="middle" className={`text-[10px] font-semibold ${isActive ? 'fill-teal-950' : 'fill-slate-500'}`}>
+                    {retired ? 'suppressed' : (isActive ? `activated · gate ${(weight * 100).toFixed(1)}%` : `idle · gate ${(weight * 100).toFixed(1)}%`)}
+                  </text>
+                  {showTechnical && (
+                    <text x="790" y={y + 21} textAnchor="middle" className="fill-slate-500 text-[9px]">
+                      logit = {gateLogits[expert].toFixed(2)}
+                    </text>
+                  )}
+                </g>
+              );
+            })}
+          </svg>
+        </div>
+      </section>
+
+      <section className="mb-6 grid gap-5 lg:grid-cols-[1.15fr,0.85fr]">
+        <div className={`${cardBase} p-5 sm:p-6`}>
+          <h2 className="text-xl font-semibold text-slate-900">Activated expert outputs</h2>
+
+          <div className="mt-5 space-y-4">
+            {rankedExperts.slice(0, topK).map(([expert, weight]) => (
+              <div key={expert} className={`${subCardBase} p-4`}>
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <h3 className="text-sm font-semibold text-slate-900">{expertMeta[expert].title}</h3>
+                    <p className="mt-1 text-sm leading-6 text-slate-600">{expertMeta[expert].subtitle}</p>
+                  </div>
+                  <div className="rounded-full bg-white px-3 py-1 text-xs font-semibold text-slate-700">
+                    gate {(weight * 100).toFixed(1)}%
+                  </div>
+                </div>
+                <p className="mt-3 text-sm leading-6 text-slate-700">{expertMeta[expert].description}</p>
+                <p className="mt-2 text-sm font-medium leading-6 text-teal-900">{expertOutputs[expert].note}</p>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        <div className={`${cardBase} p-5 sm:p-6`}>
+          <h2 className="text-xl font-semibold text-slate-900">Full routing ranking</h2>
+
+          <div className="mt-4 space-y-3">
+            {rankedExperts.map(([expert, weight], index) => {
+              const isActive = activeExpertSet.has(expert);
+              const retired = !expertMeta[expert].active;
+              return (
+                <div key={expert}
+                  className={`flex items-center justify-between rounded-2xl border p-3 ${
+                    retired ? 'border-slate-200 bg-slate-50 opacity-60' : isActive ? 'border-teal-300 bg-teal-50' : 'border-slate-200 bg-white'
+                  }`}>
+                  <div>
+                    <div className="text-sm font-semibold text-slate-900">{index + 1}. {expertMeta[expert].title}</div>
+                    <div className="text-xs text-slate-600">{expertMeta[expert].subtitle}</div>
+                  </div>
+                  <div className={`rounded-full px-3 py-1 text-xs font-semibold ${isActive ? 'bg-teal-700 text-white' : 'bg-slate-100 text-slate-600'}`}>
+                    {(weight * 100).toFixed(1)}%
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {showTechnical && (
+            <div className="mt-5 rounded-2xl border border-slate-200 bg-slate-50 p-4">
+              <h3 className="text-sm font-semibold text-slate-900">Gating computation</h3>
+              <p className="mt-2 rounded-xl bg-white p-3 font-mono text-sm text-slate-700">
+                gate = softmax(sum(normalized_feature × routing_weight) + bias)
+              </p>
+              <p className="mt-3 text-sm leading-6 text-slate-700">
+                Only the top-k experts by gate weight are activated; the rest are
+                skipped for this encounter, which is the core sparsity property of
+                mixture-of-experts routing.
+              </p>
+            </div>
+          )}
+        </div>
+      </section>
+
+      <section className={`${cardBase} p-5 sm:p-6`}>
+        <h2 className="text-xl font-semibold text-slate-900">Why MoE fits a quality-measure platform</h2>
+
+        <div className="mt-4 grid gap-4 md:grid-cols-3">
+          <div className={`${subCardBase} p-4`}>
+            <h3 className="text-sm font-semibold text-slate-900">Each measure is a specialist</h3>
+            <p className="mt-2 text-sm leading-6 text-slate-700">
+              HBIPS-1, 2, 3, 6, and 7 each have distinct numerator/denominator logic
+              and age-stratum rules. An expert-per-measure design keeps that logic
+              isolated instead of blending it into one dense model.
+            </p>
+          </div>
+
+          <div className={`${subCardBase} p-4`}>
+            <h3 className="text-sm font-semibold text-slate-900">Sparse activation saves work</h3>
+            <p className="mt-2 text-sm leading-6 text-slate-700">
+              Not every encounter needs every measure calculated in full detail.
+              Routing lets the platform skip irrelevant experts, similar to how
+              large MoE language models only activate a subset of experts per token.
+            </p>
+          </div>
+
+          <div className={`${subCardBase} p-4`}>
+            <h3 className="text-sm font-semibold text-slate-900">Retired measures can be suppressed, not deleted</h3>
+            <p className="mt-2 text-sm leading-6 text-slate-700">
+              HBIPS-5 was retired from active reporting. In a MoE structure the
+              router can be trained or configured to route near-zero weight to a
+              retired expert while keeping it available for historical analysis.
+            </p>
+          </div>
+        </div>
+      </section>
+    </div>
+  );
+};
+
+const root = ReactDOM.createRoot(document.getElementById('root'));
+root.render(<HbipsMoEDemo />);
+</script>
+</body>
+</html>
